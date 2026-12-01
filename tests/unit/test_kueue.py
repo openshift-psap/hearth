@@ -247,6 +247,9 @@ class TestUpdateFlavorQuotas:
 
         l40s_entry = next(r for r in cluster_b["resources"] if r["name"] == "fournos/gpu-l40s")
         assert l40s_entry["nominalQuota"] == 0
+        group = body["spec"]["resourceGroups"][0]
+        for flavor in group["flavors"]:
+            assert [r["name"] for r in flavor["resources"]] == group["coveredResources"]
 
 
 class TestUpdateFlavorQuotasClusterSlotOverride:
@@ -314,71 +317,47 @@ class TestUpdateFlavorQuotasClusterSlotOverride:
 
 
 class TestQuarantineFlavor:
-    def test_zeroes_all_resources(self) -> None:
+    def test_zeroes_slots_and_preserves_gpu_quota_and_order(self) -> None:
         mock_custom = MagicMock()
         mock_custom.get_cluster_custom_object.return_value = {
+            "metadata": {"resourceVersion": "42"},
             "spec": {
                 "resourceGroups": [
                     {
-                        "coveredResources": ["fournos/cluster-slot", "fournos/gpu-a100"],
+                        "coveredResources": ["fournos/gpu-a100", "fournos/cluster-slot"],
                         "flavors": [
                             {
                                 "name": "cluster-1",
                                 "resources": [
-                                    {"name": "fournos/cluster-slot", "nominalQuota": 100},
                                     {"name": "fournos/gpu-a100", "nominalQuota": 8},
+                                    {"name": "fournos/cluster-slot", "nominalQuota": 100},
                                 ],
                             }
                         ],
                     }
                 ]
-            }
+            },
         }
         kueue = KueueClient(mock_custom)
 
         kueue.quarantine_flavor("cluster-1")
 
         body = mock_custom.patch_cluster_custom_object.call_args[1]["body"]
-        flavor = body["spec"]["resourceGroups"][0]["flavors"][0]
-        resources = {r["name"]: r["nominalQuota"] for r in flavor["resources"]}
-        assert resources["fournos/cluster-slot"] == 0
-        assert resources["fournos/gpu-a100"] == 0
+        assert body["metadata"] == {"resourceVersion": "42"}
+        group = body["spec"]["resourceGroups"][0]
+        assert group["coveredResources"] == ["fournos/gpu-a100", "fournos/cluster-slot"]
+        assert group["flavors"][0]["resources"] == [
+            {"name": "fournos/gpu-a100", "nominalQuota": 8},
+            {"name": "fournos/cluster-slot", "nominalQuota": 0},
+        ]
 
+        for resource in group["flavors"][0]["resources"]:
+            resource["nominalQuota"] = str(resource["nominalQuota"])
+        mock_custom.get_cluster_custom_object.return_value = body
+        mock_custom.patch_cluster_custom_object.reset_mock()
+        kueue.quarantine_flavor("cluster-1")
 
-class TestSetFlavorHealth:
-    def test_sets_healthy_true(self) -> None:
-        mock_custom = MagicMock()
-        kueue = KueueClient(mock_custom)
-
-        kueue.set_flavor_health("cluster-1", healthy=True)
-
-        mock_custom.patch_cluster_custom_object.assert_called_once()
-        body = mock_custom.patch_cluster_custom_object.call_args[1]["body"]
-        assert body["metadata"]["labels"]["fournos.dev/healthy"] == "true"
-
-    def test_sets_healthy_false(self) -> None:
-        mock_custom = MagicMock()
-        kueue = KueueClient(mock_custom)
-
-        kueue.set_flavor_health("cluster-1", healthy=False)
-
-        body = mock_custom.patch_cluster_custom_object.call_args[1]["body"]
-        assert body["metadata"]["labels"]["fournos.dev/healthy"] == "false"
-
-    def test_missing_flavor_does_not_raise(self) -> None:
-        mock_custom = MagicMock()
-        mock_custom.patch_cluster_custom_object.side_effect = ApiException(status=404)
-        kueue = KueueClient(mock_custom)
-
-        kueue.set_flavor_health("missing-cluster", healthy=False)
-
-    def test_other_api_error_propagates(self) -> None:
-        mock_custom = MagicMock()
-        mock_custom.patch_cluster_custom_object.side_effect = ApiException(status=500)
-        kueue = KueueClient(mock_custom)
-
-        with pytest.raises(ApiException):
-            kueue.set_flavor_health("cluster-1", healthy=False)
+        mock_custom.patch_cluster_custom_object.assert_not_called()
 
 
 class TestListFlavors:

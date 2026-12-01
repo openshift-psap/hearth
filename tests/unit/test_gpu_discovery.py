@@ -8,10 +8,10 @@ import pytest
 from kubernetes.client.exceptions import ApiException
 
 from hearth.core.gpu_discovery import (
-    GPUDiscoveryClient,
-    GPUDiscoveryError,
     DiscoveredGPU,
     DiscoveryResult,
+    GPUDiscoveryClient,
+    GPUDiscoveryError,
     _normalize_gpu_model,
 )
 

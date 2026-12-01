@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -14,8 +14,8 @@ from hearth.handlers.cluster import (
     _reconcile_lock_job,
     _reconcile_ttl_expiry,
     on_cluster_create,
-    on_owner_change,
     on_hardware_change,
+    on_owner_change,
     parse_duration,
     reconcile,
 )
@@ -116,7 +116,21 @@ class TestOnCreate(_PatchBase):
 
         self.mock_kueue.create_flavor.assert_called_once_with("cluster-1")
         self.mock_kueue.add_flavor_to_cluster_queue.assert_called_once_with("cluster-1")
-        self.mock_kueue.set_flavor_health.assert_called_once_with("cluster-1", healthy=True)
+
+    @patch("hearth.handlers.cluster._check_kubeconfig", return_value="Valid")
+    def test_resume_preserves_unreachable_status(self, mock_check: MagicMock) -> None:
+        patch_obj = self._make_patch()
+
+        on_cluster_create(
+            {"kubeconfigSecret": "kc"},
+            "cluster-1",
+            "ns",
+            {"kubeconfigStatus": "Unreachable"},
+            patch_obj,
+            {},
+        )
+
+        assert "kubeconfigStatus" not in patch_obj.status
 
     @patch("hearth.handlers.cluster._check_kubeconfig", return_value="Missing")
     def test_missing_kubeconfig(self, mock_check: MagicMock) -> None:
@@ -252,7 +266,7 @@ class TestHardwareChange(_PatchBase):
 class TestReconcileTTLExpiry(_PatchBase):
     def test_expired_lock(self) -> None:
         patch_obj = self._make_patch()
-        expired = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+        expired = (datetime.now(UTC) - timedelta(minutes=5)).isoformat()
         status = {"locked": True, "lockExpiresAt": expired}
         spec = {"kubeconfigSecret": "kc", "owner": "nathan"}
 
@@ -263,7 +277,7 @@ class TestReconcileTTLExpiry(_PatchBase):
 
     def test_not_expired(self) -> None:
         patch_obj = self._make_patch()
-        future = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+        future = (datetime.now(UTC) + timedelta(hours=2)).isoformat()
         status = {"locked": True, "lockExpiresAt": future}
         spec = {"kubeconfigSecret": "kc", "owner": "nathan"}
 
@@ -321,7 +335,7 @@ class TestReconcileGPUDiscovery(_PatchBase):
 
     def test_respects_interval(self) -> None:
         patch_obj = self._make_patch()
-        recent = datetime.now(timezone.utc).isoformat()
+        recent = datetime.now(UTC).isoformat()
         status = {"kubeconfigStatus": "Valid"}
         spec = {
             "kubeconfigSecret": "kc",
@@ -382,30 +396,11 @@ class TestReconcileGPUDiscovery(_PatchBase):
 
         self.mock_gpu_discovery.discover_gpus.side_effect = GPUDiscoveryError("timeout")
 
-        _reconcile_gpu_discovery(spec, "cluster-1", status, patch_obj)
+        reconcile(spec, "cluster-1", "ns", status, patch_obj, {})
 
         self.mock_kueue.quarantine_flavor.assert_called_once_with("cluster-1")
-        self.mock_kueue.set_flavor_health.assert_called_once_with("cluster-1", healthy=False)
 
-    def test_already_unreachable_does_not_requarantine(self) -> None:
-        from hearth.core.gpu_discovery import GPUDiscoveryError
-
-        patch_obj = self._make_patch()
-        status = {"kubeconfigStatus": "Unreachable"}
-        spec = {
-            "kubeconfigSecret": "kc",
-            "gpuDiscoveryInterval": "5m",
-            "hardware": {"consecutiveFailures": 6},
-        }
-
-        self.mock_gpu_discovery.discover_gpus.side_effect = GPUDiscoveryError("timeout")
-
-        _reconcile_gpu_discovery(spec, "cluster-1", status, patch_obj)
-
-        self.mock_kueue.quarantine_flavor.assert_not_called()
-        self.mock_kueue.set_flavor_health.assert_not_called()
-
-    def test_quarantine_failure_does_not_raise(self) -> None:
+    def test_quarantine_failure_retries_while_discovery_backs_off(self) -> None:
         from hearth.core.gpu_discovery import GPUDiscoveryError
 
         patch_obj = self._make_patch()
@@ -416,11 +411,20 @@ class TestReconcileGPUDiscovery(_PatchBase):
             "hardware": {"consecutiveFailures": 4},
         }
         self.mock_gpu_discovery.discover_gpus.side_effect = GPUDiscoveryError("timeout")
-        self.mock_kueue.quarantine_flavor.side_effect = RuntimeError("api down")
+        self.mock_kueue.quarantine_flavor.side_effect = [ApiException(status=409), None]
 
-        _reconcile_gpu_discovery(spec, "cluster-1", status, patch_obj)
+        reconcile(spec, "cluster-1", "ns", status, patch_obj, {})
 
         assert patch_obj.status["kubeconfigStatus"] == "Unreachable"
+        next_patch = self._make_patch()
+        spec["hardware"] = patch_obj.spec["hardware"] | {
+            "lastDiscovery": datetime.now(UTC).isoformat()
+        }
+        reconcile(spec, "cluster-1", "ns", patch_obj.status, next_patch, {})
+
+        assert "kubeconfigStatus" not in next_patch.status
+        self.mock_gpu_discovery.discover_gpus.assert_called_once()
+        assert self.mock_kueue.quarantine_flavor.call_count == 2
 
     def test_recovery_from_unreachable_restores_quota(self) -> None:
         from hearth.core.gpu_discovery import DiscoveredGPU, DiscoveryResult
@@ -442,9 +446,8 @@ class TestReconcileGPUDiscovery(_PatchBase):
         self.mock_kueue.update_flavor_quotas.assert_called_once_with(
             "cluster-1", [("a100", 8)], cluster_slot_quota=100
         )
-        self.mock_kueue.set_flavor_health.assert_called_once_with("cluster-1", healthy=True)
 
-    def test_recovery_restore_failure_does_not_raise(self) -> None:
+    def test_recovery_retries_a_failed_quota_restore(self) -> None:
         from hearth.core.gpu_discovery import DiscoveredGPU, DiscoveryResult
 
         patch_obj = self._make_patch()
@@ -457,11 +460,19 @@ class TestReconcileGPUDiscovery(_PatchBase):
             timestamp="2026-04-29T10:00:00Z",
         )
         self.mock_gpu_discovery.discover_gpus.return_value = result
-        self.mock_kueue.update_flavor_quotas.side_effect = RuntimeError("api down")
+        self.mock_kueue.update_flavor_quotas.side_effect = [ApiException(status=409), {}]
 
-        _reconcile_gpu_discovery(spec, "cluster-1", status, patch_obj)
+        reconcile(spec, "cluster-1", "ns", status, patch_obj, {})
 
-        assert patch_obj.status["kubeconfigStatus"] == "Valid"
+        assert "kubeconfigStatus" not in patch_obj.status
+        assert "hardware" not in patch_obj.spec
+        self.mock_kueue.quarantine_flavor.assert_called_once_with("cluster-1")
+
+        next_patch = self._make_patch()
+        reconcile(spec, "cluster-1", "ns", status, next_patch, {})
+
+        assert next_patch.status["kubeconfigStatus"] == "Valid"
+        assert self.mock_kueue.update_flavor_quotas.call_count == 2
 
     def test_healthy_recovery_does_not_touch_quota(self) -> None:
         """When already Valid, a normal successful discovery should not call
@@ -481,7 +492,7 @@ class TestReconcileGPUDiscovery(_PatchBase):
 
         _reconcile_gpu_discovery(spec, "cluster-1", status, patch_obj)
 
-        self.mock_kueue.set_flavor_health.assert_not_called()
+        self.mock_kueue.update_flavor_quotas.assert_not_called()
 
 
 class TestReconcileLockJob(_PatchBase):
@@ -530,7 +541,7 @@ class TestReconcileFull(_PatchBase):
     @patch("hearth.handlers.cluster._reconcile_lock_job")
     @patch("hearth.handlers.cluster._reconcile_gpu_discovery")
     @patch("hearth.handlers.cluster._reconcile_ttl_expiry")
-    @patch("hearth.handlers.cluster._reconcile_kubeconfig")
+    @patch("hearth.handlers.cluster._reconcile_kubeconfig", return_value="Valid")
     def test_calls_all_steps(
         self,
         mock_kc: MagicMock,
@@ -557,7 +568,12 @@ class TestReconcileFull(_PatchBase):
         mock_lock: MagicMock,
     ) -> None:
         call_order = []
-        mock_kc.side_effect = lambda *a, **kw: call_order.append("kubeconfig")
+
+        def check_kubeconfig(*args, **kwargs):
+            call_order.append("kubeconfig")
+            return "Valid"
+
+        mock_kc.side_effect = check_kubeconfig
         mock_ttl.side_effect = lambda *a, **kw: call_order.append("ttl")
         mock_gpu.side_effect = lambda *a, **kw: call_order.append("gpu")
         mock_lock.side_effect = lambda *a, **kw: call_order.append("lock")

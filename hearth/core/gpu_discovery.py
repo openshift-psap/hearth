@@ -4,10 +4,11 @@ import base64
 import logging
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import yaml
-from kubernetes import client, config as k8s_config
+from kubernetes import client
+from kubernetes import config as k8s_config
 
 from hearth.settings import settings
 
@@ -104,7 +105,7 @@ class GPUDiscoveryClient:
         if isinstance(parsed, str):
             try:
                 parsed = yaml.safe_load(base64.b64decode(parsed).decode())
-            except Exception as exc:
+            except (ValueError, yaml.YAMLError) as exc:
                 logger.debug(
                     "Secret %r: double-base64 decode failed, will attempt as raw YAML: %s",
                     secret_name,
@@ -181,7 +182,7 @@ class GPUDiscoveryClient:
         )
 
         total = sum(g.count for g in gpus)
-        timestamp = datetime.now(timezone.utc).isoformat()
+        timestamp = datetime.now(UTC).isoformat()
 
         logger.info(
             "Discovered %d GPUs on cluster %s: %s",
