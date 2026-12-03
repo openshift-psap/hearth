@@ -98,6 +98,21 @@ class TestGPUDiscoveryClient:
 
     @patch("hearth.core.gpu_discovery.k8s_config")
     @patch("hearth.core.gpu_discovery.client")
+    def test_reachability_probe_limits_node_list(
+        self, mock_k8s_client: MagicMock, mock_k8s_config: MagicMock
+    ) -> None:
+        discovery, mock_core = self._make_client()
+        self._mock_kubeconfig_secret(mock_core)
+        target = mock_k8s_client.CoreV1Api.return_value
+        target.list_node.return_value = object()
+
+        discovery.probe_cluster("cpu-cluster", "kubeconfig-cpu-cluster", "psap-secrets")
+
+        assert target.list_node.call_args.kwargs["limit"] == 1
+        mock_k8s_config.new_client_from_config_dict.return_value.close.assert_called_once()
+
+    @patch("hearth.core.gpu_discovery.k8s_config")
+    @patch("hearth.core.gpu_discovery.client")
     def test_discover_single_gpu_type(
         self, mock_k8s_client: MagicMock, mock_k8s_config: MagicMock
     ) -> None:

@@ -236,14 +236,14 @@ def _delete_sentinel_job(job_name: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# TIMER — GPU discovery, TTL expiry, self-healing
+# TIMER — Reachability, GPU discovery, TTL expiry, self-healing
 # ---------------------------------------------------------------------------
 
 
 def reconcile(spec, name, namespace, status, patch, body, **kwargs):
     kubeconfig_status = _reconcile_kubeconfig(spec, name, status, patch)
     _reconcile_ttl_expiry(spec, name, status, patch)
-    if kubeconfig_status == "Valid":
+    if kubeconfig_status == "Valid" and _reconcile_reachability(spec, name, status, patch):
         _reconcile_gpu_discovery(spec, name, status, patch)
     if patch.status.get("kubeconfigStatus", status.get("kubeconfigStatus")) == "Unreachable":
         try:
@@ -294,16 +294,56 @@ def _reconcile_ttl_expiry(spec, name, status, patch):
         _release_lock(name, patch)
 
 
+def _backoff_multiplier(failures: int) -> int:
+    """Use the base interval, then 2x, 4x, and at most 6x after repeated failures."""
+    return min(2 ** max(0, min(failures - 2, 3)), 6)
+
+
+def _interval_elapsed(timestamp: str | None, interval: timedelta, now: datetime) -> bool:
+    if not timestamp:
+        return True
+    try:
+        previous = datetime.fromisoformat(timestamp)
+    except (ValueError, TypeError):
+        return True
+    if previous.tzinfo is None:
+        previous = previous.replace(tzinfo=UTC)
+    return now - previous >= interval
+
+
+def _reconcile_reachability(spec, name, status, patch) -> bool:
+    """Probe the cluster when due and return whether GPU discovery can proceed."""
+    now = datetime.now(UTC)
+    failures = status.get("consecutiveProbeFailures", 0)
+    interval = timedelta(seconds=settings.reconcile_interval_sec * _backoff_multiplier(failures))
+    if not _interval_elapsed(status.get("lastProbeAttempt"), interval, now):
+        return failures == 0 and status.get("kubeconfigStatus") != "Unreachable"
+
+    # Measure backoff from this attempt even when the target does not respond.
+    patch.status["lastProbeAttempt"] = now.isoformat()
+    try:
+        ctx.gpu_discovery.probe_cluster(name, spec["kubeconfigSecret"], settings.secrets_namespace)
+    except GPUDiscoveryError as exc:
+        failures += 1
+        patch.status["consecutiveProbeFailures"] = failures
+        if failures >= 5:
+            patch.status["kubeconfigStatus"] = "Unreachable"
+        logger.warning(
+            "FournosCluster %s: reachability probe failed (%d consecutive): %s", name, failures, exc
+        )
+        return False
+
+    patch.status["consecutiveProbeFailures"] = 0
+    return True
+
+
 def _reconcile_gpu_discovery(spec, name, status, patch):
-    # "Unreachable" is set by this function itself after repeated connectivity
-    # failures (as opposed to "Missing"/"Invalid", which come from the
-    # kubeconfig *secret* check). Discovery must keep retrying while
-    # Unreachable, or a cluster could never self-heal.
-    if status.get("kubeconfigStatus") not in ("Valid", "Unreachable"):
+    effective_status = patch.status.get("kubeconfigStatus", status.get("kubeconfigStatus"))
+    if effective_status not in ("Valid", "Unreachable"):
         return
 
     hardware = spec.get("hardware") or {}
-    last_discovery_str = hardware.get("lastDiscovery")
+    was_unreachable = effective_status == "Unreachable"
 
     interval_str = spec.get("gpuDiscoveryInterval", "5m")
     try:
@@ -312,21 +352,11 @@ def _reconcile_gpu_discovery(spec, name, status, patch):
         interval = timedelta(seconds=settings.gpu_discovery_default_interval_sec)
 
     consecutive_failures = hardware.get("consecutiveFailures", 0)
-    if consecutive_failures >= 3:
-        backoff_multiplier = min(2 ** (consecutive_failures - 2), 6)
-        interval = interval * backoff_multiplier
-
-    if last_discovery_str:
-        try:
-            last_discovery = datetime.fromisoformat(last_discovery_str)
-            if last_discovery.tzinfo is None:
-                last_discovery = last_discovery.replace(tzinfo=UTC)
-            if datetime.now(UTC) - last_discovery < interval:
-                return
-        except (ValueError, TypeError):
-            pass
-
-    was_unreachable = status.get("kubeconfigStatus") == "Unreachable"
+    interval *= _backoff_multiplier(consecutive_failures)
+    if not was_unreachable and not _interval_elapsed(
+        hardware.get("lastDiscovery"), interval, datetime.now(UTC)
+    ):
+        return
 
     try:
         result = ctx.gpu_discovery.discover_gpus(
@@ -336,9 +366,6 @@ def _reconcile_gpu_discovery(spec, name, status, patch):
         failures = consecutive_failures + 1
         patch.spec.setdefault("hardware", {})["consecutiveFailures"] = failures
         patch.spec["hardware"]["lastError"] = str(exc)
-
-        if failures >= 5:
-            patch.status["kubeconfigStatus"] = "Unreachable"
 
         patch.status.setdefault("conditions", []).append(
             _make_condition(
@@ -368,6 +395,7 @@ def _reconcile_gpu_discovery(spec, name, status, patch):
     ]
 
     if was_unreachable:
+        # Refresh GPU inventory after a successful probe before reopening admission.
         try:
             restored = ctx.kueue.update_flavor_quotas(
                 name,

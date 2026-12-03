@@ -121,6 +121,14 @@ spec:
                     - Missing
                     - Invalid
                     - Unreachable
+                lastProbeAttempt:
+                  type: string
+                  format: date-time
+                  description: Start time of the last target API reachability probe.
+                consecutiveProbeFailures:
+                  type: integer
+                  minimum: 0
+                  description: Consecutive target API reachability probe failures.
                 locked:
                   type: boolean
                 lockExpiresAt:
