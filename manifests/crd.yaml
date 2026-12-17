@@ -125,6 +125,14 @@ spec:
                   type: string
                   format: date-time
                   description: Start time of the last target API reachability probe.
+                lastProbeFailure:
+                  type: string
+                  format: date-time
+                  description: Completion time of the last failed target API reachability probe.
+                lastProbeSuccess:
+                  type: string
+                  format: date-time
+                  description: Completion time of the last successful target API reachability probe.
                 consecutiveProbeFailures:
                   type: integer
                   minimum: 0

@@ -324,6 +324,7 @@ def _reconcile_reachability(spec, name, status, patch) -> bool:
     try:
         ctx.gpu_discovery.probe_cluster(name, spec["kubeconfigSecret"], settings.secrets_namespace)
     except GPUDiscoveryError as exc:
+        patch.status["lastProbeFailure"] = datetime.now(UTC).isoformat()
         failures += 1
         patch.status["consecutiveProbeFailures"] = failures
         if failures >= 5:
@@ -333,6 +334,7 @@ def _reconcile_reachability(spec, name, status, patch) -> bool:
         )
         return False
 
+    patch.status["lastProbeSuccess"] = datetime.now(UTC).isoformat()
     patch.status["consecutiveProbeFailures"] = 0
     return True
 

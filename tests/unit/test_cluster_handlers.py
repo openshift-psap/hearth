@@ -12,6 +12,7 @@ from hearth.handlers.cluster import (
     _build_gpu_summary,
     _reconcile_gpu_discovery,
     _reconcile_lock_job,
+    _reconcile_reachability,
     _reconcile_ttl_expiry,
     on_cluster_create,
     on_hardware_change,
@@ -366,6 +367,37 @@ class TestReconcileGPUDiscovery(_PatchBase):
         assert patch_obj.spec["hardware"]["lastError"] == "timeout"
         assert "kubeconfigStatus" not in patch_obj.status
 
+    @pytest.mark.parametrize(
+        ("failed", "outcome_field"),
+        [(True, "lastProbeFailure"), (False, "lastProbeSuccess")],
+    )
+    @patch("hearth.handlers.cluster.datetime", wraps=datetime)
+    def test_records_probe_completion_time(
+        self, clock: MagicMock, failed: bool, outcome_field: str
+    ) -> None:
+        from hearth.core.gpu_discovery import GPUDiscoveryError
+
+        start = datetime(2026, 4, 29, 10, tzinfo=UTC)
+        finished = start + timedelta(seconds=2)
+        clock.now.side_effect = [start, finished]
+        status = {
+            "lastProbeSuccess": (start - timedelta(minutes=2)).isoformat(),
+            "lastProbeFailure": (start - timedelta(minutes=1)).isoformat(),
+        }
+        patch_obj = self._make_patch()
+        if failed:
+            self.mock_gpu_discovery.probe_cluster.side_effect = GPUDiscoveryError("timeout")
+
+        reachable = _reconcile_reachability(
+            {"kubeconfigSecret": "kc"}, "cluster-1", status, patch_obj
+        )
+        assert reachable is (not failed)
+        assert patch_obj.status == {
+            "lastProbeAttempt": start.isoformat(),
+            outcome_field: finished.isoformat(),
+            "consecutiveProbeFailures": int(failed),
+        }
+
     @patch("hearth.handlers.cluster.datetime", wraps=datetime)
     def test_reachability_backoff_uses_last_attempt(self, clock: MagicMock) -> None:
         from hearth.core.gpu_discovery import GPUDiscoveryError
@@ -408,6 +440,8 @@ class TestReconcileGPUDiscovery(_PatchBase):
         reconcile(spec, "cluster-1", "ns", patch_obj.status, next_patch, {})
 
         assert "kubeconfigStatus" not in next_patch.status
+        assert "lastProbeFailure" not in next_patch.status
+        assert "lastProbeSuccess" not in next_patch.status
         self.mock_gpu_discovery.probe_cluster.assert_called_once()
         assert self.mock_kueue.quarantine_flavor.call_count == 2
 
@@ -458,6 +492,7 @@ class TestReconcileGPUDiscovery(_PatchBase):
         reconcile(spec, "cluster-1", "ns", status, patch_obj, {})
 
         assert "kubeconfigStatus" not in patch_obj.status
+        assert patch_obj.status["lastProbeSuccess"] == start.isoformat()
         assert "hardware" not in patch_obj.spec
         self.mock_kueue.quarantine_flavor.assert_called_once_with("cluster-1")
 
