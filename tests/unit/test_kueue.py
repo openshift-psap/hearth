@@ -2,12 +2,23 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from unittest.mock import MagicMock
 
 import pytest
 from kubernetes.client.exceptions import ApiException
 
 from hearth.core.kueue import KueueClient
+
+
+@pytest.fixture
+def pod_accounting_group() -> dict:
+    return {
+        "coveredResources": ["pods"],
+        "flavors": [
+            {"name": "pod-accounting", "resources": [{"name": "pods", "nominalQuota": 100}]}
+        ],
+    }
 
 
 class TestCreateFlavor:
@@ -82,6 +93,31 @@ class TestAddFlavorToClusterQueue:
         assert resources["fournos/cluster-slot"] == 100
         assert resources["fournos/gpu-a100"] == 0
 
+    def test_adds_flavor_to_slot_group_after_pod_accounting(self, pod_accounting_group) -> None:
+        cq = self._make_cq()
+        cq["metadata"] = {"resourceVersion": "42"}
+        groups = cq["spec"]["resourceGroups"]
+        groups[0]["coveredResources"].reverse()
+        groups[0]["flavors"][0]["resources"].reverse()
+        groups.insert(0, deepcopy(pod_accounting_group))
+        mock_custom = MagicMock()
+        mock_custom.get_cluster_custom_object.return_value = cq
+
+        KueueClient(mock_custom).add_flavor_to_cluster_queue("new-cluster")
+
+        body = mock_custom.patch_cluster_custom_object.call_args[1]["body"]
+        assert body["metadata"] == {"resourceVersion": "42"}
+        pods, clusters = body["spec"]["resourceGroups"]
+        assert pods == pod_accounting_group
+        assert clusters["coveredResources"] == ["fournos/gpu-a100", "fournos/cluster-slot"]
+        assert clusters["flavors"][-1] == {
+            "name": "new-cluster",
+            "resources": [
+                {"name": "fournos/gpu-a100", "nominalQuota": 0},
+                {"name": "fournos/cluster-slot", "nominalQuota": 100},
+            ],
+        }
+
     def test_flavor_already_in_cq(self) -> None:
         mock_custom = MagicMock()
         mock_custom.get_cluster_custom_object.return_value = self._make_cq()
@@ -101,14 +137,20 @@ class TestAddFlavorToClusterQueue:
 
         assert result is None
 
-    def test_adds_cluster_slot_to_covered_resources(self) -> None:
+    def test_adds_cluster_slot_to_existing_gpu_group(self, pod_accounting_group) -> None:
         cq = {
             "spec": {
                 "resourceGroups": [
+                    deepcopy(pod_accounting_group),
                     {
                         "coveredResources": ["fournos/gpu-a100"],
-                        "flavors": [],
-                    }
+                        "flavors": [
+                            {
+                                "name": "existing-cluster",
+                                "resources": [{"name": "fournos/gpu-a100", "nominalQuota": 8}],
+                            }
+                        ],
+                    },
                 ]
             }
         }
@@ -119,8 +161,13 @@ class TestAddFlavorToClusterQueue:
         kueue.add_flavor_to_cluster_queue("new-cluster")
 
         body = mock_custom.patch_cluster_custom_object.call_args[1]["body"]
-        covered = body["spec"]["resourceGroups"][0]["coveredResources"]
-        assert "fournos/cluster-slot" in covered
+        pods, clusters = body["spec"]["resourceGroups"]
+        assert pods == pod_accounting_group
+        assert clusters["coveredResources"] == ["fournos/gpu-a100", "fournos/cluster-slot"]
+        assert clusters["flavors"][0]["resources"] == [
+            {"name": "fournos/gpu-a100", "nominalQuota": 8},
+            {"name": "fournos/cluster-slot", "nominalQuota": 0},
+        ]
 
     def test_preserves_existing_flavors(self) -> None:
         existing = [
@@ -286,17 +333,19 @@ class TestUpdateFlavorQuotasClusterSlotOverride:
         assert resources["fournos/cluster-slot"] == 0
         assert resources["fournos/gpu-a100"] == 0
 
-    def test_explicit_slot_quota_restores(self) -> None:
+    def test_explicit_slot_quota_restores(self, pod_accounting_group) -> None:
         mock_custom = MagicMock()
-        mock_custom.get_cluster_custom_object.return_value = self._make_cq_with_flavor(
-            "cluster-1", slot_quota=0
-        )
+        cq = self._make_cq_with_flavor("cluster-1", slot_quota=0)
+        cq["spec"]["resourceGroups"].insert(0, deepcopy(pod_accounting_group))
+        mock_custom.get_cluster_custom_object.return_value = cq
         kueue = KueueClient(mock_custom)
 
         kueue.update_flavor_quotas("cluster-1", [("a100", 8)], cluster_slot_quota=100)
 
         body = mock_custom.patch_cluster_custom_object.call_args[1]["body"]
-        flavor = body["spec"]["resourceGroups"][0]["flavors"][0]
+        pods, clusters = body["spec"]["resourceGroups"]
+        assert pods == pod_accounting_group
+        flavor = clusters["flavors"][0]
         resources = {r["name"]: r["nominalQuota"] for r in flavor["resources"]}
         assert resources["fournos/cluster-slot"] == 100
         assert resources["fournos/gpu-a100"] == 8
@@ -317,12 +366,13 @@ class TestUpdateFlavorQuotasClusterSlotOverride:
 
 
 class TestQuarantineFlavor:
-    def test_zeroes_slots_and_preserves_gpu_quota_and_order(self) -> None:
+    def test_zeroes_slots_and_preserves_gpu_quota_and_order(self, pod_accounting_group) -> None:
         mock_custom = MagicMock()
         mock_custom.get_cluster_custom_object.return_value = {
             "metadata": {"resourceVersion": "42"},
             "spec": {
                 "resourceGroups": [
+                    deepcopy(pod_accounting_group),
                     {
                         "coveredResources": ["fournos/gpu-a100", "fournos/cluster-slot"],
                         "flavors": [
@@ -334,7 +384,7 @@ class TestQuarantineFlavor:
                                 ],
                             }
                         ],
-                    }
+                    },
                 ]
             },
         }
@@ -344,7 +394,8 @@ class TestQuarantineFlavor:
 
         body = mock_custom.patch_cluster_custom_object.call_args[1]["body"]
         assert body["metadata"] == {"resourceVersion": "42"}
-        group = body["spec"]["resourceGroups"][0]
+        pods, group = body["spec"]["resourceGroups"]
+        assert pods == pod_accounting_group
         assert group["coveredResources"] == ["fournos/gpu-a100", "fournos/cluster-slot"]
         assert group["flavors"][0]["resources"] == [
             {"name": "fournos/gpu-a100", "nominalQuota": 8},

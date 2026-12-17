@@ -24,6 +24,33 @@ class KueueClient:
     def _gpu_resource_name(gpu_type: str) -> str:
         return f"{settings.gpu_resource_prefix}{gpu_type.lower()}"
 
+    @staticmethod
+    def _cluster_resource_group(resource_groups: list[dict]) -> dict:
+        for group in resource_groups:
+            if CLUSTER_SLOT_RESOURCE in group.get("coveredResources", []):
+                return group
+
+        # Older queues can have GPU quota before they have cluster slots.
+        for group in resource_groups:
+            if any(
+                resource.startswith(settings.gpu_resource_prefix)
+                for resource in group.get("coveredResources", [])
+            ):
+                return group
+        return resource_groups[0]
+
+    def _patch_resource_groups(self, cluster_queue: dict, resource_groups: list[dict]) -> dict:
+        body = {"spec": {"resourceGroups": resource_groups}}
+        if resource_version := cluster_queue.get("metadata", {}).get("resourceVersion"):
+            body["metadata"] = {"resourceVersion": resource_version}
+        return self._k8s.patch_cluster_custom_object(
+            group=KUEUE_GROUP,
+            version=KUEUE_VERSION,
+            plural=KUEUE_CLUSTER_QUEUE_PLURAL,
+            name=settings.kueue_cluster_queue_name,
+            body=body,
+        )
+
     def list_flavors(self) -> set[str]:
         result = self._k8s.list_cluster_custom_object(
             group=KUEUE_GROUP,
@@ -71,12 +98,12 @@ class KueueClient:
                 return None
             raise
 
-        resource_groups = cq.get("spec", {}).get("resourceGroups", [])
+        resource_groups = deepcopy(cq.get("spec", {}).get("resourceGroups", []))
         if not resource_groups:
             logger.warning("ClusterQueue %s has no resourceGroups", cq_name)
             return None
 
-        rg = resource_groups[0]
+        rg = self._cluster_resource_group(resource_groups)
         flavors = rg.get("flavors", [])
 
         for f in flavors:
@@ -85,29 +112,25 @@ class KueueClient:
                 return None
 
         covered = list(rg.get("coveredResources", []))
-        resources: list[dict] = []
-        for resource_name in covered:
-            if resource_name == CLUSTER_SLOT_RESOURCE:
-                resources.append({"name": CLUSTER_SLOT_RESOURCE, "nominalQuota": MAX_CLUSTER_SLOTS})
-            else:
-                resources.append({"name": resource_name, "nominalQuota": 0})
-
-        if not any(r["name"] == CLUSTER_SLOT_RESOURCE for r in resources):
-            resources.append({"name": CLUSTER_SLOT_RESOURCE, "nominalQuota": MAX_CLUSTER_SLOTS})
         if CLUSTER_SLOT_RESOURCE not in covered:
             covered.append(CLUSTER_SLOT_RESOURCE)
-        rg["coveredResources"] = sorted(covered)
+            for flavor in flavors:
+                flavor.setdefault("resources", []).append(
+                    {"name": CLUSTER_SLOT_RESOURCE, "nominalQuota": 0}
+                )
+        rg["coveredResources"] = covered
 
+        resources = [
+            {
+                "name": resource,
+                "nominalQuota": MAX_CLUSTER_SLOTS if resource == CLUSTER_SLOT_RESOURCE else 0,
+            }
+            for resource in covered
+        ]
         flavors.append({"name": flavor_name, "resources": resources})
         rg["flavors"] = flavors
 
-        result = self._k8s.patch_cluster_custom_object(
-            group=KUEUE_GROUP,
-            version=KUEUE_VERSION,
-            plural=KUEUE_CLUSTER_QUEUE_PLURAL,
-            name=cq_name,
-            body={"spec": {"resourceGroups": resource_groups}},
-        )
+        result = self._patch_resource_groups(cq, resource_groups)
         logger.info("Added flavor %s to ClusterQueue %s", flavor_name, cq_name)
         return result
 
@@ -137,7 +160,7 @@ class KueueClient:
             logger.warning("ClusterQueue %s has no resourceGroups", cq_name)
             return None
 
-        rg = resource_groups[0]
+        rg = self._cluster_resource_group(resource_groups)
         covered = rg.get("coveredResources", [])
         flavors = rg.get("flavors", [])
 
@@ -193,17 +216,7 @@ class KueueClient:
         if resource_groups == current_groups:
             return cq
 
-        body = {"spec": {"resourceGroups": resource_groups}}
-        if resource_version := cq.get("metadata", {}).get("resourceVersion"):
-            body["metadata"] = {"resourceVersion": resource_version}
-
-        result = self._k8s.patch_cluster_custom_object(
-            group=KUEUE_GROUP,
-            version=KUEUE_VERSION,
-            plural=KUEUE_CLUSTER_QUEUE_PLURAL,
-            name=cq_name,
-            body=body,
-        )
+        result = self._patch_resource_groups(cq, resource_groups)
         logger.info(
             "Updated ClusterQueue %s flavor %s quotas: %s",
             cq_name,
