@@ -23,7 +23,7 @@ class Settings(BaseSettings):
     reconcile_interval_sec: float = Field(
         default=30.0,
         gt=0,
-        description="Timer reconciliation interval for FournosCluster objects",
+        description="Timer reconciliation and base reachability probe interval in seconds",
     )
     gpu_discovery_default_interval_sec: float = Field(
         default=300.0,

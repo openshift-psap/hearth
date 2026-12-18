@@ -4,10 +4,11 @@ import base64
 import logging
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import yaml
-from kubernetes import client, config as k8s_config
+from kubernetes import client
+from kubernetes import config as k8s_config
 
 from hearth.settings import settings
 
@@ -104,7 +105,7 @@ class GPUDiscoveryClient:
         if isinstance(parsed, str):
             try:
                 parsed = yaml.safe_load(base64.b64decode(parsed).decode())
-            except Exception as exc:
+            except (ValueError, yaml.YAMLError) as exc:
                 logger.debug(
                     "Secret %r: double-base64 decode failed, will attempt as raw YAML: %s",
                     secret_name,
@@ -115,12 +116,14 @@ class GPUDiscoveryClient:
             raise GPUDiscoveryError(f"Secret {secret_name!r} kubeconfig is not valid YAML")
         return parsed
 
-    def discover_gpus(
+    def _list_target_nodes(
         self,
         cluster_name: str,
         kubeconfig_secret: str,
         secrets_namespace: str,
-    ) -> DiscoveryResult:
+        *,
+        limit: int | None = None,
+    ) -> client.V1NodeList:
         kubeconfig_dict = self._read_kubeconfig_from_secret(kubeconfig_secret, secrets_namespace)
 
         if "current-context" not in kubeconfig_dict:
@@ -140,7 +143,7 @@ class GPUDiscoveryClient:
 
         try:
             target_core = client.CoreV1Api(api_client)
-            nodes = target_core.list_node(_request_timeout=timeout)
+            return target_core.list_node(limit=limit, _request_timeout=timeout)
         except Exception as exc:
             raise GPUDiscoveryError(
                 f"Failed to connect to cluster {cluster_name!r}: {exc}"
@@ -148,6 +151,19 @@ class GPUDiscoveryClient:
         finally:
             api_client.close()
 
+    def probe_cluster(
+        self, cluster_name: str, kubeconfig_secret: str, secrets_namespace: str
+    ) -> None:
+        """Check the target API with a one-node request, regardless of accelerator inventory."""
+        self._list_target_nodes(cluster_name, kubeconfig_secret, secrets_namespace, limit=1)
+
+    def discover_gpus(
+        self,
+        cluster_name: str,
+        kubeconfig_secret: str,
+        secrets_namespace: str,
+    ) -> DiscoveryResult:
+        nodes = self._list_target_nodes(cluster_name, kubeconfig_secret, secrets_namespace)
         gpu_counts: dict[tuple[str, str, str], list[int]] = {}
 
         for node in nodes.items:
@@ -181,7 +197,7 @@ class GPUDiscoveryClient:
         )
 
         total = sum(g.count for g in gpus)
-        timestamp = datetime.now(timezone.utc).isoformat()
+        timestamp = datetime.now(UTC).isoformat()
 
         logger.info(
             "Discovered %d GPUs on cluster %s: %s",

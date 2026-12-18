@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from kubernetes import client
+from urllib3.exceptions import HTTPError
 
 from hearth.constants import (
     COND_GPU_DISCOVERED,
@@ -13,6 +14,7 @@ from hearth.constants import (
     CRD_VERSION,
     FOURNOSJOB_PLURAL,
     LABEL_CLUSTER_LOCK,
+    MAX_CLUSTER_SLOTS,
 )
 from hearth.core.gpu_discovery import GPUDiscoveryError
 from hearth.settings import settings
@@ -43,7 +45,7 @@ def _make_condition(
         "status": status,
         "reason": reason,
         "message": message,
-        "lastTransitionTime": datetime.now(timezone.utc).isoformat(),
+        "lastTransitionTime": datetime.now(UTC).isoformat(),
     }
 
 
@@ -60,8 +62,8 @@ def _check_kubeconfig(spec: dict) -> str:
     try:
         core.read_namespaced_secret(secret_name, settings.secrets_namespace)
         return "Valid"
-    except Exception as exc:
-        if hasattr(exc, "status") and exc.status == 404:
+    except (client.exceptions.ApiException, HTTPError) as exc:
+        if getattr(exc, "status", None) == 404:
             return "Missing"
         logger.warning("Error checking kubeconfig secret %s: %s", secret_name, exc)
         return "Invalid"
@@ -81,7 +83,8 @@ def on_cluster_create(spec, name, namespace, status, patch, body, **kwargs):
 
     kubeconfig_status = _check_kubeconfig(spec)
 
-    patch.status["kubeconfigStatus"] = kubeconfig_status
+    if status.get("kubeconfigStatus") != "Unreachable":
+        patch.status["kubeconfigStatus"] = kubeconfig_status
     patch.status["locked"] = False
     patch.status["conditions"] = [
         _make_condition(
@@ -125,7 +128,7 @@ def on_hardware_change(spec, name, old, new, patch, **kwargs):
         try:
             ctx.kueue.update_flavor_quotas(name, gpu_resources)
             logger.info("FournosCluster %s: updated CQ quotas from spec.hardware", name)
-        except Exception as exc:
+        except (client.exceptions.ApiException, HTTPError) as exc:
             logger.warning("FournosCluster %s: failed to update flavor quotas: %s", name, exc)
 
     patch.status["gpuSummary"] = _build_gpu_summary(gpus)
@@ -140,7 +143,7 @@ def _apply_lock(spec: dict, name: str, patch, owner: str) -> None:
     lock_job = _lock_job_name(name)
     _create_sentinel_job(name, lock_job, owner)
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     patch.status["locked"] = True
     patch.status["ownerSetAt"] = now.isoformat()
     patch.status["lockJobName"] = lock_job
@@ -233,21 +236,29 @@ def _delete_sentinel_job(job_name: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# TIMER — GPU discovery, TTL expiry, self-healing
+# TIMER — Reachability, GPU discovery, TTL expiry, self-healing
 # ---------------------------------------------------------------------------
 
 
 def reconcile(spec, name, namespace, status, patch, body, **kwargs):
-    _reconcile_kubeconfig(spec, name, status, patch)
+    kubeconfig_status = _reconcile_kubeconfig(spec, name, status, patch)
     _reconcile_ttl_expiry(spec, name, status, patch)
-    _reconcile_gpu_discovery(spec, name, status, patch)
+    if kubeconfig_status == "Valid" and _reconcile_reachability(spec, name, status, patch):
+        _reconcile_gpu_discovery(spec, name, status, patch)
+    if patch.status.get("kubeconfigStatus", status.get("kubeconfigStatus")) == "Unreachable":
+        try:
+            ctx.kueue.quarantine_flavor(name)
+        except (client.exceptions.ApiException, HTTPError) as exc:
+            logger.warning("FournosCluster %s: failed to quarantine flavor: %s", name, exc)
     _reconcile_lock_job(spec, name, status, patch)
 
 
-def _reconcile_kubeconfig(spec, name, status, patch):
+def _reconcile_kubeconfig(spec, name, status, patch) -> str:
     current = _check_kubeconfig(spec)
     prev = status.get("kubeconfigStatus")
-    if current != prev:
+    # The secret can still exist during an outage. Only a successful probe
+    # and quota restoration can clear Unreachable.
+    if current != prev and prev != "Unreachable":
         patch.status["kubeconfigStatus"] = current
         patch.status.setdefault("conditions", []).append(
             _make_condition(
@@ -257,6 +268,7 @@ def _reconcile_kubeconfig(spec, name, status, patch):
             )
         )
         logger.info("FournosCluster %s: kubeconfigStatus changed %s -> %s", name, prev, current)
+    return current
 
 
 def _reconcile_ttl_expiry(spec, name, status, patch):
@@ -273,21 +285,67 @@ def _reconcile_ttl_expiry(spec, name, status, patch):
         return
 
     if expires_at.tzinfo is None:
-        expires_at = expires_at.replace(tzinfo=timezone.utc)
+        expires_at = expires_at.replace(tzinfo=UTC)
 
-    if datetime.now(timezone.utc) >= expires_at:
+    if datetime.now(UTC) >= expires_at:
         prev_owner = spec.get("owner", "unknown")
         logger.info("FournosCluster %s: ownership expired (was owned by %s)", name, prev_owner)
         patch.spec["owner"] = ""
         _release_lock(name, patch)
 
 
+def _backoff_multiplier(failures: int) -> int:
+    """Use the base interval, then 2x, 4x, and at most 6x after repeated failures."""
+    return min(2 ** max(0, min(failures - 2, 3)), 6)
+
+
+def _interval_elapsed(timestamp: str | None, interval: timedelta, now: datetime) -> bool:
+    if not timestamp:
+        return True
+    try:
+        previous = datetime.fromisoformat(timestamp)
+    except (ValueError, TypeError):
+        return True
+    if previous.tzinfo is None:
+        previous = previous.replace(tzinfo=UTC)
+    return now - previous >= interval
+
+
+def _reconcile_reachability(spec, name, status, patch) -> bool:
+    """Probe the cluster when due and return whether GPU discovery can proceed."""
+    now = datetime.now(UTC)
+    failures = status.get("consecutiveProbeFailures", 0)
+    interval = timedelta(seconds=settings.reconcile_interval_sec * _backoff_multiplier(failures))
+    if not _interval_elapsed(status.get("lastProbeAttempt"), interval, now):
+        return failures == 0 and status.get("kubeconfigStatus") != "Unreachable"
+
+    # Measure backoff from this attempt even when the target does not respond.
+    patch.status["lastProbeAttempt"] = now.isoformat()
+    try:
+        ctx.gpu_discovery.probe_cluster(name, spec["kubeconfigSecret"], settings.secrets_namespace)
+    except GPUDiscoveryError as exc:
+        patch.status["lastProbeFailure"] = datetime.now(UTC).isoformat()
+        failures += 1
+        patch.status["consecutiveProbeFailures"] = failures
+        if failures >= 5:
+            patch.status["kubeconfigStatus"] = "Unreachable"
+        logger.warning(
+            "FournosCluster %s: reachability probe failed (%d consecutive): %s", name, failures, exc
+        )
+        return False
+
+    patch.status["lastProbeSuccess"] = datetime.now(UTC).isoformat()
+    patch.status["consecutiveProbeFailures"] = 0
+    return True
+
+
 def _reconcile_gpu_discovery(spec, name, status, patch):
-    if status.get("kubeconfigStatus") != "Valid":
+    effective_status = patch.status.get("kubeconfigStatus", status.get("kubeconfigStatus"))
+    if effective_status not in ("Valid", "Unreachable"):
         return
 
     hardware = spec.get("hardware") or {}
-    last_discovery_str = hardware.get("lastDiscovery")
+    was_unreachable = effective_status == "Unreachable"
 
     interval_str = spec.get("gpuDiscoveryInterval", "5m")
     try:
@@ -296,19 +354,11 @@ def _reconcile_gpu_discovery(spec, name, status, patch):
         interval = timedelta(seconds=settings.gpu_discovery_default_interval_sec)
 
     consecutive_failures = hardware.get("consecutiveFailures", 0)
-    if consecutive_failures >= 3:
-        backoff_multiplier = min(2 ** (consecutive_failures - 2), 6)
-        interval = interval * backoff_multiplier
-
-    if last_discovery_str:
-        try:
-            last_discovery = datetime.fromisoformat(last_discovery_str)
-            if last_discovery.tzinfo is None:
-                last_discovery = last_discovery.replace(tzinfo=timezone.utc)
-            if datetime.now(timezone.utc) - last_discovery < interval:
-                return
-        except (ValueError, TypeError):
-            pass
+    interval *= _backoff_multiplier(consecutive_failures)
+    if not was_unreachable and not _interval_elapsed(
+        hardware.get("lastDiscovery"), interval, datetime.now(UTC)
+    ):
+        return
 
     try:
         result = ctx.gpu_discovery.discover_gpus(
@@ -318,9 +368,6 @@ def _reconcile_gpu_discovery(spec, name, status, patch):
         failures = consecutive_failures + 1
         patch.spec.setdefault("hardware", {})["consecutiveFailures"] = failures
         patch.spec["hardware"]["lastError"] = str(exc)
-
-        if failures >= 5:
-            patch.status["kubeconfigStatus"] = "Unreachable"
 
         patch.status.setdefault("conditions", []).append(
             _make_condition(
@@ -348,6 +395,22 @@ def _reconcile_gpu_discovery(spec, name, status, patch):
         }
         for g in result.gpus
     ]
+
+    if was_unreachable:
+        # Refresh GPU inventory after a successful probe before reopening admission.
+        try:
+            restored = ctx.kueue.update_flavor_quotas(
+                name,
+                [(g["shortName"], g["count"]) for g in gpu_dicts],
+                cluster_slot_quota=MAX_CLUSTER_SLOTS,
+            )
+        except (client.exceptions.ApiException, HTTPError) as exc:
+            logger.warning("FournosCluster %s: failed to restore flavor quota: %s", name, exc)
+            return
+        if restored is None:
+            return
+        patch.status["kubeconfigStatus"] = "Valid"
+        logger.info("FournosCluster %s: recovered, restored ResourceFlavor quota", name)
 
     patch.spec["hardware"] = {
         "gpus": gpu_dicts,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from copy import deepcopy
 
 from kubernetes import client
 
@@ -22,6 +23,33 @@ class KueueClient:
     @staticmethod
     def _gpu_resource_name(gpu_type: str) -> str:
         return f"{settings.gpu_resource_prefix}{gpu_type.lower()}"
+
+    @staticmethod
+    def _cluster_resource_group(resource_groups: list[dict]) -> dict:
+        for group in resource_groups:
+            if CLUSTER_SLOT_RESOURCE in group.get("coveredResources", []):
+                return group
+
+        # Older queues can have GPU quota before they have cluster slots.
+        for group in resource_groups:
+            if any(
+                resource.startswith(settings.gpu_resource_prefix)
+                for resource in group.get("coveredResources", [])
+            ):
+                return group
+        return resource_groups[0]
+
+    def _patch_resource_groups(self, cluster_queue: dict, resource_groups: list[dict]) -> dict:
+        body = {"spec": {"resourceGroups": resource_groups}}
+        if resource_version := cluster_queue.get("metadata", {}).get("resourceVersion"):
+            body["metadata"] = {"resourceVersion": resource_version}
+        return self._k8s.patch_cluster_custom_object(
+            group=KUEUE_GROUP,
+            version=KUEUE_VERSION,
+            plural=KUEUE_CLUSTER_QUEUE_PLURAL,
+            name=settings.kueue_cluster_queue_name,
+            body=body,
+        )
 
     def list_flavors(self) -> set[str]:
         result = self._k8s.list_cluster_custom_object(
@@ -70,12 +98,12 @@ class KueueClient:
                 return None
             raise
 
-        resource_groups = cq.get("spec", {}).get("resourceGroups", [])
+        resource_groups = deepcopy(cq.get("spec", {}).get("resourceGroups", []))
         if not resource_groups:
             logger.warning("ClusterQueue %s has no resourceGroups", cq_name)
             return None
 
-        rg = resource_groups[0]
+        rg = self._cluster_resource_group(resource_groups)
         flavors = rg.get("flavors", [])
 
         for f in flavors:
@@ -84,36 +112,33 @@ class KueueClient:
                 return None
 
         covered = list(rg.get("coveredResources", []))
-        resources: list[dict] = []
-        for resource_name in covered:
-            if resource_name == CLUSTER_SLOT_RESOURCE:
-                resources.append({"name": CLUSTER_SLOT_RESOURCE, "nominalQuota": MAX_CLUSTER_SLOTS})
-            else:
-                resources.append({"name": resource_name, "nominalQuota": 0})
-
-        if not any(r["name"] == CLUSTER_SLOT_RESOURCE for r in resources):
-            resources.append({"name": CLUSTER_SLOT_RESOURCE, "nominalQuota": MAX_CLUSTER_SLOTS})
         if CLUSTER_SLOT_RESOURCE not in covered:
             covered.append(CLUSTER_SLOT_RESOURCE)
-        rg["coveredResources"] = sorted(covered)
+            for flavor in flavors:
+                flavor.setdefault("resources", []).append(
+                    {"name": CLUSTER_SLOT_RESOURCE, "nominalQuota": 0}
+                )
+        rg["coveredResources"] = covered
 
+        resources = [
+            {
+                "name": resource,
+                "nominalQuota": MAX_CLUSTER_SLOTS if resource == CLUSTER_SLOT_RESOURCE else 0,
+            }
+            for resource in covered
+        ]
         flavors.append({"name": flavor_name, "resources": resources})
         rg["flavors"] = flavors
 
-        result = self._k8s.patch_cluster_custom_object(
-            group=KUEUE_GROUP,
-            version=KUEUE_VERSION,
-            plural=KUEUE_CLUSTER_QUEUE_PLURAL,
-            name=cq_name,
-            body={"spec": {"resourceGroups": resource_groups}},
-        )
+        result = self._patch_resource_groups(cq, resource_groups)
         logger.info("Added flavor %s to ClusterQueue %s", flavor_name, cq_name)
         return result
 
     def update_flavor_quotas(
         self,
         flavor_name: str,
-        gpu_resources: list[tuple[str, int]],
+        gpu_resources: list[tuple[str, int]] | None,
+        cluster_slot_quota: int | None = None,
     ) -> dict | None:
         cq_name = settings.kueue_cluster_queue_name
         try:
@@ -129,13 +154,14 @@ class KueueClient:
                 return None
             raise
 
-        resource_groups = cq.get("spec", {}).get("resourceGroups", [])
+        current_groups = cq.get("spec", {}).get("resourceGroups", [])
+        resource_groups = deepcopy(current_groups)
         if not resource_groups:
             logger.warning("ClusterQueue %s has no resourceGroups", cq_name)
             return None
 
-        rg = resource_groups[0]
-        covered = set(rg.get("coveredResources", []))
+        rg = self._cluster_resource_group(resource_groups)
+        covered = rg.get("coveredResources", [])
         flavors = rg.get("flavors", [])
 
         target_flavor = None
@@ -152,37 +178,45 @@ class KueueClient:
             )
             return None
 
-        new_resources: list[dict] = []
-        for short_name, count in gpu_resources:
-            resource_name = self._gpu_resource_name(short_name)
-            covered.add(resource_name)
-            new_resources.append({"name": resource_name, "nominalQuota": count})
+        updates = {}
+        if gpu_resources is not None:
+            updates.update(
+                {name: 0 for name in covered if name.startswith(settings.gpu_resource_prefix)}
+            )
+            updates.update(
+                {self._gpu_resource_name(short_name): count for short_name, count in gpu_resources}
+            )
 
-        existing_slot = next(
-            (r for r in target_flavor.get("resources", []) if r["name"] == CLUSTER_SLOT_RESOURCE),
-            None,
-        )
-        slot_quota = existing_slot["nominalQuota"] if existing_slot else MAX_CLUSTER_SLOTS
-        new_resources.append({"name": CLUSTER_SLOT_RESOURCE, "nominalQuota": slot_quota})
-        covered.add(CLUSTER_SLOT_RESOURCE)
+        if cluster_slot_quota is None:
+            cluster_slot_quota = next(
+                (
+                    r["nominalQuota"]
+                    for r in target_flavor.get("resources", [])
+                    if r["name"] == CLUSTER_SLOT_RESOURCE
+                ),
+                MAX_CLUSTER_SLOTS,
+            )
+        updates[CLUSTER_SLOT_RESOURCE] = cluster_slot_quota
 
-        rg["coveredResources"] = sorted(covered)
-        target_flavor["resources"] = new_resources
+        # Keep resource lists aligned with coveredResources for Kueue validation.
+        rg["coveredResources"] = list(dict.fromkeys([*covered, *updates]))
+        for flavor in flavors:
+            existing = {r["name"]: r for r in flavor.get("resources", [])}
+            if flavor is target_flavor:
+                for resource_name, quota in updates.items():
+                    resource = existing.setdefault(resource_name, {"name": resource_name})
+                    # Kubernetes returns resource quantities as strings.
+                    if str(resource.get("nominalQuota")) != str(quota):
+                        resource["nominalQuota"] = quota
+            flavor["resources"] = [
+                existing.get(name, {"name": name, "nominalQuota": 0})
+                for name in rg["coveredResources"]
+            ]
 
-        # Backfill: ensure every flavor has an entry for every covered resource
-        for f in flavors:
-            existing_names = {r["name"] for r in f.get("resources", [])}
-            for resource_name in rg["coveredResources"]:
-                if resource_name not in existing_names:
-                    f.setdefault("resources", []).append({"name": resource_name, "nominalQuota": 0})
+        if resource_groups == current_groups:
+            return cq
 
-        result = self._k8s.patch_cluster_custom_object(
-            group=KUEUE_GROUP,
-            version=KUEUE_VERSION,
-            plural=KUEUE_CLUSTER_QUEUE_PLURAL,
-            name=cq_name,
-            body={"spec": {"resourceGroups": resource_groups}},
-        )
+        result = self._patch_resource_groups(cq, resource_groups)
         logger.info(
             "Updated ClusterQueue %s flavor %s quotas: %s",
             cq_name,
@@ -190,3 +224,7 @@ class KueueClient:
             gpu_resources,
         )
         return result
+
+    def quarantine_flavor(self, flavor_name: str) -> dict | None:
+        """Block new admissions by zeroing the flavor's cluster-slot quota."""
+        return self.update_flavor_quotas(flavor_name, None, cluster_slot_quota=0)
